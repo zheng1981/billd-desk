@@ -1,0 +1,39 @@
+name: RustDesk Custom Build
+on:
+  push:
+    tags:
+      - "custom-*"
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          sudo apt-get clean || true
+          df -h
+      - name: Build custom RustDesk
+        run: |
+          set -euo pipefail
+          set -a
+          . ./.custom-build.env
+          set +a
+          python3 ubuntu/build.py \
+            --version "$BASE_VERSION" \
+            --source-dir "$GITHUB_WORKSPACE" \
+            --rust-version "$RUST_VERSION" \
+            --flutter-version "$FLUTTER_VERSION" \
+            --vcpkg-commit "$VCPKG_COMMIT_ID" \
+            --skip-patches \
+            --out-dir "$GITHUB_WORKSPACE/dist"
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-custom-deb
+          path: dist/*.deb
+          if-no-files-found: error
