@@ -1134,7 +1134,13 @@ pub fn main_get_license() -> String {
 }
 
 pub fn main_get_version() -> String {
-    get_version()
+    // Custom build: version string shown in the UI only.
+    const CUSTOM_DISPLAY_VERSION: &str = "1.5.0";
+    if CUSTOM_DISPLAY_VERSION.is_empty() {
+        get_version()
+    } else {
+        CUSTOM_DISPLAY_VERSION.to_owned()
+    }
 }
 
 pub fn main_get_fav() -> Vec<String> {
