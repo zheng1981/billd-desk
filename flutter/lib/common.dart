@@ -3061,7 +3061,10 @@ int versionCmp(String v1, String v2) {
 }
 
 String getWindowName({WindowType? overrideType}) {
-  final name = bind.mainGetAppNameSync();
+  const String customWindowTitle = "远程助手";
+  final name = customWindowTitle.isNotEmpty
+      ? customWindowTitle
+      : bind.mainGetAppNameSync();
   switch (overrideType ?? kWindowType) {
     case WindowType.Main:
       return name;
