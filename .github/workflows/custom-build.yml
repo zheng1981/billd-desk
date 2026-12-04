@@ -1,0 +1,756 @@
+name: RustDesk Custom Build
+on:
+  push:
+    tags:
+      - "custom-*"
+
+permissions:
+  contents: write
+
+env:
+  BASE_VERSION: "1.5.3"
+  RUST_VERSION: "1.75"
+  MAC_RUST_VERSION: "1.81"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  PRODUCT_NAME: "VNNDesk"
+  NDK_VERSION: "r28c"
+  CARGO_NDK_VERSION: "3.1.2"
+  LLVM_VERSION: "15.0.6"
+
+jobs:
+  bridge:
+    if: ${{ true }}
+    uses: ./.github/workflows/bridge.yml
+
+  topmost:
+    if: ${{ true }}
+    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
+    with:
+      upload-artifact: true
+      target: windows-2022
+      configuration: Release
+      platform: x64
+      target_version: Windows10
+
+  linux:
+    if: ${{ true }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost || true
+          sudo apt-get clean || true
+          df -h
+      - name: Build Linux deb
+        run: |
+          set -euo pipefail
+          python3 ubuntu/build.py \
+            --version "$BASE_VERSION" \
+            --source-dir "$GITHUB_WORKSPACE" \
+            --rust-version "$RUST_VERSION" \
+            --flutter-version "$FLUTTER_VERSION" \
+            --vcpkg-commit "$VCPKG_COMMIT_ID" \
+            --skip-patches \
+            --out-dir "$GITHUB_WORKSPACE/dist"
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-linux
+          path: dist/*.deb
+          if-no-files-found: error
+
+  windows:
+    if: ${{ true }}
+    needs: [bridge, topmost]
+    runs-on: windows-2022
+    timeout-minutes: 360
+    env:
+      # 产品名可能是中文，Python 在 Windows 默认 cp1252 打印会 UnicodeEncodeError
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: pwsh
+        run: |
+          Get-Content .custom-build.env | ForEach-Object {
+            if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$') {
+              "$($matches[1])=$($matches[2])" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            }
+          }
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+      - name: Install LLVM and Clang
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          architecture: x64
+      - name: Replace engine with RustDesk custom Flutter engine
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          flutter doctor -v
+          # 从实际安装位置解析 Flutter 根目录，避免写死 hostedtoolcache 路径
+          $flutterExe = (Get-Command flutter -ErrorAction Stop | Select-Object -First 1).Source
+          $flutterRoot = Split-Path -Parent (Split-Path -Parent $flutterExe)
+          Write-Host "Flutter: $flutterExe"
+          Write-Host "Flutter root: $flutterRoot"
+          $engineRoot = Join-Path $flutterRoot "bin\cache\artifacts\engine"
+          # 预热 Windows 引擎产物（windows-x64-release 由 precache 生成）
+          flutter precache --windows
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $engineRoot)) {
+            Write-Warning "flutter precache 失败或引擎目录缺失（exit=$LASTEXITCODE），重试一次"
+            flutter precache --windows
+          }
+          $dest = Join-Path $engineRoot "windows-x64-release"
+          if (-not (Test-Path $dest)) {
+            Write-Host "engine 目录内容："
+            if (Test-Path $engineRoot) { Get-ChildItem $engineRoot | Select-Object -ExpandProperty Name | Write-Host }
+            throw "Flutter 引擎目录不存在：$dest，precache 未成功"
+          }
+          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Copy-Item -Path windows-x64-release\* -Destination $dest -Recurse -Force
+          if (-not (Test-Path (Join-Path $dest "flutter_windows.dll"))) {
+            throw "引擎替换不完整：$dest 缺少 flutter_windows.dll"
+          }
+          Write-Host "已替换引擎文件到 $dest"
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          FLUTTER_ROOT=$(dirname $(dirname $(which flutter)))
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$FLUTTER_ROOT"
+          cd "$FLUTTER_ROOT"
+          if [ "$FLUTTER_VERSION" = "3.24.5" ]; then
+            git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+          fi
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet x64-windows-static --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build RustDesk
+        shell: pwsh
+        run: |
+          python .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item .\flutter\build\windows\x64\runner\Release .\rustdesk
+          $product = $env:PRODUCT_NAME
+          if ([string]::IsNullOrWhiteSpace($product)) { $product = "RustDesk" }
+          $safe = ($product -replace '[<>&:"/\\|?*]', '_').TrimEnd('.', ' ')
+          if ([string]::IsNullOrWhiteSpace($safe)) { $safe = "RustDesk" }
+          if ($safe -ne "rustdesk") {
+            Rename-Item -Path ".\rustdesk\rustdesk.exe" -NewName "$safe.exe"
+            "CUSTOM_EXE_NAME=$safe.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          } else {
+            "CUSTOM_EXE_NAME=rustdesk.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          "CUSTOM_PRODUCT_SAFE=$safe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Copy Runner.res
+        continue-on-error: true
+        shell: bash
+        run: |
+          runner_res=$(find . -name "Runner.res" | head -n 1)
+          if [ -n "$runner_res" ]; then cp "$runner_res" ./libs/portable/Runner.res; fi
+      - name: Download topmost window helper
+        uses: actions/download-artifact@v4
+        with:
+          name: topmostwindow-artifacts-x64
+          path: ./rustdesk
+      - name: Build self-extracted exe
+        shell: bash
+        run: |
+          sed -i '/dpiAware/d' res/manifest.xml
+          pushd ./libs/portable
+          python -m pip install -r requirements.txt
+          python ./generate.py -f ../../rustdesk/ -o . -e "../../rustdesk/$CUSTOM_EXE_NAME"
+          popd
+          mkdir -p ./SignOutput
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk-$BASE_VERSION-x64.exe"
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@v2
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          Push-Location .\res\msi
+          python preprocess.py --arp --app-name "$env:CUSTOM_PRODUCT_SAFE" --version "$env:BASE_VERSION" -d ..\..\rustdesk
+          if ($LASTEXITCODE -ne 0) { throw "preprocess.py 失败（exit $LASTEXITCODE）" }
+
+          # 产品名可能是中文：把 MSI 数据库与摘要信息代码页统一设为 936（GBK），避免 WIX0311；
+          # 英文产品名是 ASCII 子集，936 下不受影响
+          $pkgWxs = "Package\Package.wxs"
+          $wxs = Get-Content $pkgWxs -Raw
+          $wxs = $wxs -replace 'Codepage="[^"]*"', 'Codepage="936"'
+          if ($wxs -notmatch '<Package\s[^>]*\bCodepage=') {
+            $wxs = $wxs -replace '<Package\s', '<Package Codepage="936" '
+          }
+          if ($wxs -notmatch '<Package\s[^>]*\bCodepage="936"' -or $wxs -notmatch 'SummaryInformation[^>]*Codepage="936"') {
+            throw "无法在 Package.wxs 中设置 MSI 代码页 936"
+          }
+          # 安装目录名与 exe 名都来自 preprocess 写入的 Product 定义，确认与产品名一致
+          $defines = Get-Content "Package\Includes.wxi" -Raw
+          if (-not $defines.Contains($env:CUSTOM_PRODUCT_SAFE)) {
+            throw "Includes.wxi 的 Product 与产品名 '$env:CUSTOM_PRODUCT_SAFE' 不一致，目录名会与 exe 命名不符"
+          }
+          Set-Content -Path $pkgWxs -Value $wxs -NoNewline
+
+          nuget restore msi.sln
+          if ($LASTEXITCODE -ne 0) { throw "nuget restore 失败（exit $LASTEXITCODE）" }
+          msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
+          if ($LASTEXITCODE -ne 0) { throw "msbuild 失败（exit $LASTEXITCODE）" }
+
+          $msi = Get-ChildItem .\Package\bin -Recurse -Filter Package.msi -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $msi) {
+            Write-Host "未找到 Package.msi，Package\bin 目录内容："
+            if (Test-Path .\Package\bin) { Get-ChildItem .\Package\bin -Recurse | Select-Object -First 40 -ExpandProperty FullName | Write-Host }
+            throw "MSI 未生成：msbuild 成功但找不到 Package.msi，无法执行 Move-Item"
+          }
+          New-Item -ItemType Directory -Force -Path ..\..\SignOutput | Out-Null
+          Move-Item $msi.FullName "..\..\SignOutput\rustdesk-$env:BASE_VERSION-x64.msi"
+          Pop-Location
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-windows
+          path: |
+            SignOutput/*.msi
+            SignOutput/*.exe
+          if-no-files-found: error
+
+  android:
+    if: ${{ true }}
+    needs: [bridge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-linux-android
+            android-target: arm64-v8a
+            flutter-platform: android-arm64
+            ndk-script: ./flutter/ndk_arm64.sh
+            libcxx: aarch64-linux-android
+            apk-abi: arm64-v8a
+          - arch: armv7
+            target: armv7-linux-androideabi
+            android-target: armeabi-v7a
+            flutter-platform: android-arm
+            ndk-script: ./flutter/ndk_arm.sh
+            libcxx: arm-linux-androideabi
+            apk-abi: armeabi-v7a
+          - arch: x86_64
+            target: x86_64-linux-android
+            android-target: x86_64
+            flutter-platform: android-x64
+            ndk-script: ./flutter/ndk_x64.sh
+            libcxx: x86_64-linux-android
+            apk-abi: x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+      - name: Setup JDK 17
+        # AGP 8.10 / Gradle 8.11 需要 JDK 17，避免 flutter doctor 误用镜像自带的 JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 || true
+          sudo apt-mark unhold libunwind-dev libunwind8 || true
+          sudo dpkg --configure -a || true
+          sudo apt-get -f install -y --allow-downgrades || true
+          sudo apt-get install -y --no-install-recommends libunwind-dev || true
+          PACKAGES="clang cmake curl gcc-multilib git g++ g++-multilib \
+            libayatana-appindicator3-dev libasound2-dev libc6-dev libclang-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev \
+            libpulse-dev libssl-dev libunwind-dev libva-dev libxcb-randr0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev llvm-dev \
+            nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget"
+          sudo apt-get install -y --no-install-recommends $PACKAGES \
+            || (sudo apt-get -f install -y --allow-downgrades; sudo apt-get install -y $PACKAGES)
+      - name: Configure Gradle mirrors and retries
+        # 只在 settings 层追加镜像：按源分流、镜像优先、官方兜底；绝不改动 project 仓库与 repositoriesMode
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle"
+          cat > "$HOME/.gradle/init.gradle" <<'EOF'
+          def centralMirrors = [
+              'https://maven.aliyun.com/repository/public',
+              'https://repo.huaweicloud.com/repository/maven',
+              'https://mirrors.cloud.tencent.com/nexus/repository/maven-public',
+          ]
+          def googleMirrors = [
+              'https://maven.aliyun.com/repository/google',
+              'https://repo.huaweicloud.com/repository/maven',
+          ]
+          def pluginMirrors = [
+              'https://maven.aliyun.com/repository/gradle-plugin',
+          ]
+          // Google Maven 独有的 group，避免 Central 构件被问到 Google 镜像
+          def googleGroups = [
+              'androidx\\..*',
+              'android\\.arch\\..*',
+              'com\\.android(\\..*)?',
+              'com\\.google\\.android(\\..*)?',
+              'com\\.google\\.firebase(\\..*)?',
+              'com\\.google\\.mlkit(\\..*)?',
+              'com\\.google\\.prefab(\\..*)?',
+              'com\\.google\\.testing(\\..*)?',
+              'com\\.google\\.ar(\\..*)?',
+          ]
+
+          def addMirrors = { repos ->
+              // Central 类：排除 Google 专属 group，其余走 Central 镜像
+              centralMirrors.each { u ->
+                  repos.maven {
+                      url u
+                      content {
+                          googleGroups.each { g -> excludeGroupByRegex g }
+                      }
+                  }
+              }
+              // Google 类：只承接 Google 专属 group
+              googleMirrors.each { u ->
+                  repos.maven {
+                      url u
+                      content {
+                          googleGroups.each { g -> includeGroupByRegex g }
+                      }
+                  }
+              }
+              // 插件门户类
+              pluginMirrors.each { u ->
+                  repos.maven {
+                      url u
+                      content {
+                          includeGroupByRegex 'org\\.jetbrains\\.kotlin.*'
+                          includeGroupByRegex 'com\\.google\\.protobuf'
+                          includeGroupByRegex 'com\\.google\\.devtools\\.ksp.*'
+                          includeGroupByRegex 'dev\\.flutter.*'
+                      }
+                  }
+              }
+              // 官方源最后：镜像缺构件（404）时自动兜底
+              repos.google()
+              repos.mavenCentral()
+              repos.gradlePluginPortal()
+          }
+
+          def applyMirrors = { settings ->
+              addMirrors(settings.pluginManagement.repositories)
+              try {
+                  addMirrors(settings.dependencyResolutionManagement.repositories)
+              } catch (Throwable ignored) {
+              }
+          }
+
+          // settings 的 plugins{} 在求值期解析，必须用 beforeSettings 提前追加；
+          // Gradle < 8.0 无该回调时退回 settingsEvaluated
+          try {
+              beforeSettings { settings -> applyMirrors(settings) }
+          } catch (Throwable ignored) {
+              settingsEvaluated { settings -> applyMirrors(settings) }
+          }
+          EOF
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          systemProp.org.gradle.internal.repository.max.retries=10
+          systemProp.org.gradle.internal.repository.initial.backoff=2000
+          systemProp.org.gradle.internal.http.connectionTimeout=120000
+          systemProp.org.gradle.internal.http.socketTimeout=120000
+          EOF
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          FLUTTER_ROOT=$(dirname $(dirname $(which flutter)))
+          cd "$FLUTTER_ROOT"
+          if [ "$FLUTTER_VERSION" = "3.24.5" ]; then
+            git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+      - name: Preflight Gradle dependency resolution
+        # 预检只为尽早暴露镜像/网络问题：上游 .gitignore 忽略了 gradlew，
+        # 先按 Flutter 工具的方式从 SDK 缓存注入；拿不到 wrapper 或非网络原因失败时只告警，不阻断真实构建
+        run: |
+          FLUTTER_ROOT=$(dirname $(dirname $(which flutter)))
+          cd flutter/android || { echo "::warning::flutter/android 不存在，跳过预检"; exit 0; }
+          if [ ! -x gradlew ]; then
+            flutter precache --android >/dev/null 2>&1 || true
+            WRAPPER="$FLUTTER_ROOT/bin/cache/artifacts/gradle_wrapper"
+            if [ -f "$WRAPPER/gradlew" ] && [ -f "$WRAPPER/gradle/wrapper/gradle-wrapper.jar" ]; then
+              cp "$WRAPPER/gradlew" .
+              if [ -f "$WRAPPER/gradlew.bat" ]; then cp "$WRAPPER/gradlew.bat" .; fi
+              mkdir -p gradle/wrapper
+              cp "$WRAPPER/gradle/wrapper/gradle-wrapper.jar" gradle/wrapper/
+              chmod +x gradlew
+              echo "已从 Flutter SDK 缓存注入 gradle wrapper"
+            else
+              echo "::warning::未找到 gradlew 且 Flutter SDK 缓存缺少 gradle_wrapper，跳过预检（真实构建会由 flutter 自动注入）"
+              exit 0
+            fi
+          fi
+          if [ ! -f local.properties ]; then
+            printf 'flutter.sdk=%s\n' "$FLUTTER_ROOT" > local.properties
+            if [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+              printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT" >> local.properties
+            fi
+          fi
+          log=/tmp/gradle-preflight.log
+          if ./gradlew --console=plain :app:dependencies --configuration releaseRuntimeClasspath > "$log" 2>&1; then
+            echo "Gradle 依赖预检通过"
+            exit 0
+          fi
+          tail -n 120 "$log"
+          if grep -qiE '429|too many requests|502 bad gateway|503 service|connection reset|read timed out|unknown host' "$log"; then
+            echo "::error::Gradle 依赖预检发现网络/镜像问题，真实构建大概率也会失败"
+            exit 1
+          fi
+          echo "::warning::Gradle 依赖预检失败但非网络原因，继续真实构建"
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          if ! ./flutter/build_android_deps.sh "${{ matrix.android-target }}"; then
+            find "${VCPKG_ROOT}/" -name "*.log" -exec sh -c 'echo "== $1 =="; tail -n 200 "$1"' _ {} \;
+            exit 1
+          fi
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+          components: rustfmt
+      - name: Build RustDesk lib
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          ${{ matrix.ndk-script }}
+          mkdir -p "./flutter/android/app/src/main/jniLibs/${{ matrix.android-target }}"
+          cp "./target/${{ matrix.target }}/release/liblibrustdesk.so" \
+             "./flutter/android/app/src/main/jniLibs/${{ matrix.android-target }}/librustdesk.so"
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/${{ matrix.libcxx }}/libc++_shared.so" \
+             "./flutter/android/app/src/main/jniLibs/${{ matrix.android-target }}/"
+      - name: Build APK
+        # JDK 由 actions/setup-java 统一注入（JAVA_HOME / PATH），此处不再写死系统 JDK 路径
+        run: |
+          java -version
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          set -o pipefail
+          build_ok=0
+          for attempt in 1 2 3; do
+            log="/tmp/apk-build-$attempt.log"
+            if (cd flutter && flutter build apk --release --split-per-abi \
+                  --target-platform ${{ matrix.flutter-platform }}) 2>&1 | tee "$log"; then
+              build_ok=1
+              break
+            fi
+            if grep -qiE '429|too many requests|connection reset|read timed out|502 bad gateway|503 service' "$log"; then
+              echo "第 $attempt 次构建遇到网络限流/超时，$((attempt * 30)) 秒后重试"
+              sleep $((attempt * 30))
+            else
+              exit 1
+            fi
+          done
+          if [ "$build_ok" -ne 1 ]; then
+            echo "网络重试 3 次仍失败"
+            exit 1
+          fi
+          mkdir -p output
+          mv "flutter/build/app/outputs/flutter-apk/app-${{ matrix.apk-abi }}-release.apk" \
+             "output/rustdesk-$BASE_VERSION-${{ matrix.arch }}.apk"
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-android-${{ matrix.arch }}
+          path: output/*.apk
+          if-no-files-found: error
+
+  macos:
+    if: ${{ false }}
+    needs: [bridge]
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          - {
+              target: x86_64-apple-darwin,
+              os: macos-15-intel,
+              arch: x86_64,
+              extra-build-args: "",
+            }
+          - {
+              target: aarch64-apple-darwin,
+              os: macos-15,
+              arch: aarch64,
+              extra-build-args: "--screencapturekit",
+            }
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+      - name: Install build runtime
+        run: |
+          brew install llvm create-dmg
+          if ! command -v pkg-config &>/dev/null; then brew install pkg-config; fi
+          wget https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip
+          unzip nasm-2.16.03-macosx.zip
+          sudo cp nasm-2.16.03/nasm /usr/local/bin/nasm
+          nasm --version
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          # arm64 使用与上游一致的 3.44（修复 NSTextInputContext 崩溃），x86_64 保持 3.24.5
+          flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_MACOS_ARM_VERSION || env.FLUTTER_VERSION }}
+      - name: Configure Flutter for arm64
+        if: ${{ matrix.job.arch == 'aarch64' }}
+        shell: bash
+        run: |
+          flutter config --no-enable-swift-package-manager || true
+          # 仅 1.5.x 携带 Flutter 3.44 源码补丁；旧 tag 直接使用其固定 Flutter 版本
+          if [ -f .github/patches/apply_flutter_3.44_source_patches.sh ]; then
+            brew install gnu-sed
+            export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+            bash .github/patches/apply_flutter_3.44_source_patches.sh
+          fi
+      - name: Patch Flutter
+        if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: bash
+        run: |
+          FLUTTER_ROOT=$(dirname $(dirname $(which flutter)))
+          cd "$FLUTTER_ROOT"
+          if [ "$FLUTTER_VERSION" = "3.24.5" ]; then
+            git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+      - name: Workaround for flutter issue
+        shell: bash
+        run: |
+          cd "$(dirname "$(which flutter)")"
+          sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.MAC_RUST_VERSION }}
+          targets: ${{ matrix.job.target }}
+          components: rustfmt
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.job.arch == 'aarch64' && 'bridge-artifact-flutter-3.44' || 'bridge-artifact' }}
+          path: ./
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"
+      - name: Build RustDesk
+        shell: bash
+        run: |
+          if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
+            MIN_MACOS_VERSION="12.3"
+            sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
+            sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
+            sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
+            echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
+          fi
+          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+      - name: Create unsigned dmg
+        shell: bash
+        run: |
+          CREATE_DMG="$(command -v create-dmg)"
+          CREATE_DMG="$(readlink -f "$CREATE_DMG")"
+          sed -i -e 's/MAXIMUM_UNMOUNTING_ATTEMPTS=3/MAXIMUM_UNMOUNTING_ATTEMPTS=7/' "$CREATE_DMG"
+          create-dmg --icon "RustDesk.app" 200 190 --hide-extension "RustDesk.app" --window-size 800 400 --app-drop-link 600 185 "rustdesk-$BASE_VERSION-${{ matrix.job.arch }}.dmg" ./flutter/build/macos/Build/Products/Release/RustDesk.app
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-macos-${{ matrix.job.arch }}
+          path: rustdesk-${{ env.BASE_VERSION }}-${{ matrix.job.arch }}.dmg
+          if-no-files-found: error
+
+  ios:
+    if: ${{ false }}
+    needs: [bridge]
+    runs-on: macos-latest
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+      - name: Install dependencies
+        run: brew install nasm yasm
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+      - name: Patch Flutter
+        shell: bash
+        run: |
+          FLUTTER_ROOT=$(dirname $(dirname $(which flutter)))
+          cd "$FLUTTER_ROOT"
+          if [ "$FLUTTER_VERSION" = "3.24.5" ]; then
+            git apply "$GITHUB_WORKSPACE/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          fi
+      - name: Restore bridge files
+        uses: actions/download-artifact@v4
+        with:
+          name: bridge-artifact
+          path: ./
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+      - name: Install vcpkg dependencies
+        shell: bash
+        run: |
+          "$VCPKG_ROOT/vcpkg" install --triplet arm64-ios --x-install-root="$VCPKG_ROOT/installed"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: aarch64-apple-ios
+          components: rustfmt
+      - name: Build RustDesk lib
+        run: cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
+      - name: Build IPA
+        shell: bash
+        run: |
+          cd flutter
+          flutter build ipa --release --no-codesign
+      - name: Package unsigned iOS artifact
+        shell: bash
+        run: |
+          mkdir -p output
+          if ls flutter/build/ios/ipa/*.ipa >/dev/null 2>&1; then
+            cp flutter/build/ios/ipa/*.ipa "output/rustdesk-$BASE_VERSION-ios-unsigned.ipa"
+          else
+            # --no-codesign 在部分 Flutter 版本只产出 xcarchive，打成 zip 便于下载后自行签名
+            cd flutter/build/ios/archive
+            zip -r -q "$GITHUB_WORKSPACE/output/rustdesk-$BASE_VERSION-ios-unsigned.xcarchive.zip" *.xcarchive
+          fi
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-ios
+          path: output/*
+          if-no-files-found: error
+
+  release:
+    needs: [windows, linux, android]
+    if: ${{ needs.windows.result == 'success' && needs.linux.result == 'success' && needs.android.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release
+          pattern: rustdesk-*
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "${{ env.PRODUCT_NAME }} ${{ env.BASE_VERSION }} 定制版"
+          files: release/*
+          fail_on_unmatched_files: true
