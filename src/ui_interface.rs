@@ -816,7 +816,13 @@ pub fn get_new_version() -> String {
 
 #[inline]
 pub fn get_version() -> String {
-    crate::VERSION.to_owned()
+    // Custom build: version string shown in the Sciter About page.
+    const CUSTOM_DISPLAY_VERSION: &str = "1.5.4";
+    if CUSTOM_DISPLAY_VERSION.is_empty() {
+        crate::VERSION.to_owned()
+    } else {
+        CUSTOM_DISPLAY_VERSION.to_owned()
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]

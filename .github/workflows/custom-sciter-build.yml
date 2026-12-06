@@ -1,0 +1,188 @@
+name: RustDesk Custom Lite Build
+on:
+  push:
+    tags:
+      - "sciter-*"
+
+permissions:
+  contents: write
+
+env:
+  BASE_VERSION: "1.5.4"
+  PRODUCT_NAME: "RustDesk"
+  SCITER_RUST_VERSION: "1.75"
+  LLVM_VERSION: "15.0.6"
+  VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
+  RUST_VERSION: "1.75"
+  MAC_RUST_VERSION: "1.81"
+  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_MACOS_ARM_VERSION: "3.44.9"
+  NDK_VERSION: "r28c"
+  CARGO_NDK_VERSION: "3.1.2"
+
+jobs:
+  sciter:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            target: i686-pc-windows-msvc
+            vcpkg_triplet: x86-windows-static
+            sciter_dir: x32
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+            vcpkg_triplet: x64-windows-static
+            sciter_dir: x64
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load build env
+        shell: bash
+        run: |
+          while IFS='=' read -r key value; do
+            case "$key" in ''|\#*) continue;; esac
+            printf '%s=%s\n' "$key" "$value" >> "$GITHUB_ENV"
+          done < .custom-build.env
+
+      - name: Install 32-bit LLVM (x86)
+        if: matrix.arch == 'x86'
+        uses: rustdesk-org/install-llvm-action-32bit@6aa7d9ad3df84dff01cd4596dd0fc880a7f47fce
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install 64-bit LLVM (x64)
+        if: matrix.arch == 'x64'
+        uses: KyleMayes/install-llvm-action@v2
+        with:
+          version: ${{ env.LLVM_VERSION }}
+
+      - name: Install Rust toolchain (x86)
+        if: matrix.arch == 'x86'
+        shell: bash
+        run: |
+          rustup toolchain install "${SCITER_RUST_VERSION}-i686-pc-windows-msvc" \
+            --target i686-pc-windows-msvc --component rustfmt \
+            --profile minimal --no-self-update --force-non-host
+          rustup default "${SCITER_RUST_VERSION}-i686-pc-windows-msvc" --force-non-host
+
+      - name: Install Rust toolchain (x64)
+        if: matrix.arch == 'x64'
+        shell: bash
+        run: |
+          rustup toolchain install "${SCITER_RUST_VERSION}-x86_64-pc-windows-msvc" \
+            --target x86_64-pc-windows-msvc --component rustfmt \
+            --profile minimal --no-self-update
+          rustup default "${SCITER_RUST_VERSION}-x86_64-pc-windows-msvc"
+
+      - name: Show Rust version
+        shell: bash
+        run: rustc -vV
+
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          prefix-key: ${{ matrix.arch }}-sciter
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: C:\vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: false
+
+      - name: Install vcpkg dependencies
+        shell: bash
+        env:
+          VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.vcpkg_triplet }}
+        run: |
+          if ! "$VCPKG_ROOT/vcpkg" install \
+            --triplet "${{ matrix.vcpkg_triplet }}" \
+            --x-install-root="$VCPKG_ROOT/installed"; then
+            find "${VCPKG_ROOT}/" -name "*.log" | while read -r log; do
+              echo "$log:"; echo "======"; cat "$log"; echo "======"
+            done
+            exit 1
+          fi
+
+      - name: Build rustdesk (Sciter)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python res/inline-sciter.py
+          if [ "${{ matrix.arch }}" = "x86" ]; then
+            sed -i 's/branch = "dyn"/branch = "dyn_x86"/g' ./Cargo.toml
+            cargo update -p sciter-rs --precise 674e07d3066ca9a92ced3816203ab6b652629d1e
+          fi
+          # sciter-rs 0.5.57 仍声明 #![feature(abi_thiscall)]（该 ABI 自 Rust 1.73 已稳定），
+          # stable 1.75 会以 E0554 拒绝。先拉取依赖，再删除 cargo 构建副本中的这一行；
+          # 不 fork 上游依赖，x86 与 x64 共用同一段逻辑。
+          cargo fetch
+          sciter_libs=$(find "$HOME/.cargo/git/checkouts" -path '*rust-sciter*/src/lib.rs' -type f)
+          if [ -z "$sciter_libs" ]; then
+            echo "未找到 sciter-rs 源码，无法移除 abi_thiscall 属性" >&2
+            exit 1
+          fi
+          while IFS= read -r lib; do
+            sed -i '/#!\[feature(abi_thiscall)\]/d' "$lib"
+            if grep -q '#!\[feature(abi_thiscall)\]' "$lib"; then
+              echo "移除 abi_thiscall 属性失败：$lib" >&2
+              exit 1
+            fi
+            echo "patched $lib"
+          done <<< "$sciter_libs"
+          cargo build --locked --features inline,vram,hwcodec --release --bins \
+            --target "${{ matrix.target }}"
+          mkdir -p ./Release
+          cp "./target/${{ matrix.target }}/release/rustdesk.exe" ./Release/rustdesk.exe
+          curl -LJ -o ./Release/sciter.dll \
+            "https://github.com/c-smile/sciter-sdk/raw/master/bin.win/${{ matrix.sciter_dir }}/sciter.dll"
+          curl -LJ -o ./usbmmidd_v2.zip \
+            https://github.com/rustdesk-org/rdev/releases/download/usbmmidd_v2/usbmmidd_v2.zip
+          unzip -o usbmmidd_v2.zip
+          rm -rf ./usbmmidd_v2/deviceinstaller.exe ./usbmmidd_v2/usbmmidd.bat
+          mv ./usbmmidd_v2 ./Release || true
+
+      - name: Build single-file exe (-qs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i '/dpiAware/d' res/manifest.xml
+          python -m pip install -r ./libs/portable/requirements.txt
+          python ./libs/portable/generate.py \
+            -f ./Release/ -o ./libs/portable -e ./Release/rustdesk.exe \
+            -t "${{ matrix.target }}"
+          mkdir -p ./dist
+          cp "./target/${{ matrix.target }}/release/rustdesk-portable-packer.exe" \
+            "./dist/rustdesk-${BASE_VERSION}-${{ matrix.arch }}-sciter-qs.exe"
+          ls -l ./dist
+
+      - name: Upload Sciter artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-sciter-${{ matrix.arch }}
+          path: dist/*.exe
+          if-no-files-found: error
+
+  release:
+    needs: [sciter]
+    if: ${{ always() && needs.sciter.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: rustdesk-*
+          merge-multiple: true
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "${{ env.PRODUCT_NAME }} ${{ env.BASE_VERSION }} 精简版"
+          files: |
+            dist/*.exe
+          fail_on_unmatched_files: true
