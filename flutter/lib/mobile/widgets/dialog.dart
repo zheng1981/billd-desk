@@ -9,6 +9,10 @@ import 'package:get/get.dart';
 import '../../common.dart';
 import '../../models/platform_model.dart';
 
+// Custom build: hide self-hosted server addresses in the settings dialog.
+const bool kCustomHideServerAddress = true;
+const String _kCustomHiddenServerValue = '**********';
+
 void _showSuccess() {
   showToast(translate("Successful"));
 }
@@ -73,10 +77,34 @@ void showServerSettingsWithValue(
   const labelWidth = 120.0;
   const labelSpacing = 8.0;
   var isInProgress = false;
-  final idCtrl = TextEditingController(text: serverConfig.idServer);
-  final relayCtrl = TextEditingController(text: serverConfig.relayServer);
-  final apiCtrl = TextEditingController(text: serverConfig.apiServer);
-  final keyCtrl = TextEditingController(text: serverConfig.key);
+  final idCtrl = TextEditingController(
+      text: kCustomHideServerAddress
+          ? _kCustomHiddenServerValue
+          : serverConfig.idServer);
+  final relayCtrl = TextEditingController(
+      text: kCustomHideServerAddress
+          ? _kCustomHiddenServerValue
+          : serverConfig.relayServer);
+  final apiCtrl = TextEditingController(
+      text: kCustomHideServerAddress
+          ? _kCustomHiddenServerValue
+          : serverConfig.apiServer);
+  final keyCtrl = TextEditingController(
+      text: kCustomHideServerAddress
+          ? _kCustomHiddenServerValue
+          : serverConfig.key);
+  // Custom build: an unchanged masked field keeps the existing value.
+  String resolveServerValue(
+      TextEditingController controller, String original) {
+    final value = controller.text.trim();
+    if (kCustomHideServerAddress &&
+        (value == _kCustomHiddenServerValue ||
+            (value.isNotEmpty &&
+                value.replaceAll('*', '').isEmpty))) {
+      return original.trim();
+    }
+    return value;
+  }
 
   RxString idServerMsg = ''.obs;
   RxString relayServerMsg = ''.obs;
@@ -98,10 +126,13 @@ void showServerSettingsWithValue(
           null,
           errMsgs,
           ServerConfig(
-              idServer: idCtrl.text.trim(),
-              relayServer: relayCtrl.text.trim(),
-              apiServer: apiCtrl.text.trim(),
-              key: keyCtrl.text.trim()));
+              idServer:
+                  resolveServerValue(idCtrl, serverConfig.idServer),
+              relayServer:
+                  resolveServerValue(relayCtrl, serverConfig.relayServer),
+              apiServer:
+                  resolveServerValue(apiCtrl, serverConfig.apiServer),
+              key: resolveServerValue(keyCtrl, serverConfig.key)));
       setState(() {
         isInProgress = false;
       });
@@ -147,7 +178,8 @@ void showServerSettingsWithValue(
       title: Row(
         children: [
           Expanded(child: Text(translate('ID/Relay Server'))),
-          ...ServerConfigImportExportWidgets(controllers, errMsgs),
+          if (!kCustomHideServerAddress)
+            ...ServerConfigImportExportWidgets(controllers, errMsgs),
         ],
       ),
       content: ConstrainedBox(
@@ -169,6 +201,12 @@ void showServerSettingsWithValue(
                     apiCtrl,
                     apiServerMsg.value,
                     validator: (v) {
+                      if (kCustomHideServerAddress &&
+                          v != null &&
+                          v.isNotEmpty &&
+                          v.replaceAll('*', '').isEmpty) {
+                        return null;
+                      }
                       if (v != null && v.isNotEmpty) {
                         if (!(v.startsWith('http://') ||
                             v.startsWith("https://"))) {
@@ -178,17 +216,20 @@ void showServerSettingsWithValue(
                       return null;
                     },
                   ),
-                  Padding(
-                    padding: EdgeInsetsDirectional.only(
-                      start: isDesktop || isWeb ? labelWidth + labelSpacing : 0,
+                  if (!kCustomHideServerAddress)
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(
+                        start: isDesktop || isWeb
+                            ? labelWidth + labelSpacing
+                            : 0,
+                      ),
+                      child: ApiServerWarning(
+                        controller: apiCtrl,
+                        idController: idCtrl,
+                        message: translate('api_server_connection_tip'),
+                        emptyMessage: translate('api_server_empty_tip'),
+                      ),
                     ),
-                    child: ApiServerWarning(
-                      controller: apiCtrl,
-                      idController: idCtrl,
-                      message: translate('api_server_connection_tip'),
-                      emptyMessage: translate('api_server_empty_tip'),
-                    ),
-                  ),
                   SizedBox(height: 8),
                   buildField('Key', keyCtrl, ''),
                   if (isInProgress)

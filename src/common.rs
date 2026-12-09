@@ -1066,7 +1066,10 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
     }
 }
 
+#[allow(unreachable_code)]
 pub fn check_software_update() {
+    // Custom build: software update check is disabled.
+    return;
     if is_custom_client() {
         return;
     }
@@ -1317,7 +1320,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    "http://122.51.253.91:21114".to_owned()
 }
 
 #[inline]
@@ -2706,6 +2709,11 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    // Custom build: force deep-hide options on for this build.
+    const CUSTOM_HIDDEN_BUILTIN_OPTIONS: &[&str] = &["hide-stop-service", "hide-tray"];
+    if CUSTOM_HIDDEN_BUILTIN_OPTIONS.contains(&key) {
+        return "Y".to_owned();
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()
