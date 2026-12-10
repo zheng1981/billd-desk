@@ -1162,7 +1162,13 @@ pub fn main_get_license() -> String {
 }
 
 pub fn main_get_version() -> String {
-    get_version()
+    // Custom build: version string shown in the UI only.
+    const CUSTOM_DISPLAY_VERSION: &str = "1.5.5";
+    if CUSTOM_DISPLAY_VERSION.is_empty() {
+        get_version()
+    } else {
+        CUSTOM_DISPLAY_VERSION.to_owned()
+    }
 }
 
 pub fn main_get_fav() -> Vec<String> {
@@ -2215,6 +2221,53 @@ pub fn main_start_service() {
         config::Config::set_option("stop-service".into(), "".into());
         crate::rendezvous_mediator::reset_needs_deploy_notification();
         crate::rendezvous_mediator::RendezvousMediator::restart();
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+    {
+        if crate::ui_interface::get_builtin_option("hide-service-start") != "Y" {
+            return;
+        }
+        if !crate::platform::is_installed() {
+            config::Config::set_option("stop-service".into(), "Y".into());
+            log::warn!("service auto-start skipped: RustDesk is not installed");
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::platform::macos::is_installed_daemon(false) {
+            config::Config::set_option("stop-service".into(), "Y".into());
+            log::warn!("service auto-start skipped: macOS daemon is not installed");
+            return;
+        }
+        let running = {
+            #[cfg(target_os = "windows")]
+            {
+                crate::platform::windows::is_self_service_running()
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let app = crate::get_app_name().to_lowercase();
+                std::process::Command::new("systemctl")
+                    .args(["is-active", "--quiet", &app])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
+            #[cfg(target_os = "macos")]
+            {
+                true
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+            {
+                true
+            }
+        };
+        if running {
+            config::Config::set_option("stop-service".into(), "".into());
+            log::info!("service auto-start: service already running");
+            return;
+        }
+        crate::ui_interface::set_option("stop-service".to_owned(), "".to_owned());
+        log::info!("service auto-start requested");
     }
 }
 
