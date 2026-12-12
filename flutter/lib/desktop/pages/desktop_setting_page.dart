@@ -1038,10 +1038,11 @@ class _SafetyState extends State<_Safety> with AutomaticKeepAliveClientMixin {
         controller: scrollController,
         child: Column(
           children: [
-            _lock(locked, 'Unlock Security Settings', () {
-              locked = false;
-              setState(() => {});
-            }),
+            if (bind.mainGetBuildinOption(key: 'hide-unlock-security') != 'Y')
+              _lock(locked, 'Unlock Security Settings', () {
+                locked = false;
+                setState(() => {});
+              }),
             preventMouseKeyBuilder(
               block: locked,
               child: Column(children: [
@@ -1824,10 +1825,11 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
   Widget build(BuildContext context) {
     super.build(context);
     return ListView(controller: scrollController, children: [
-      _lock(locked, 'Unlock Network Settings', () {
-        locked = false;
-        setState(() => {});
-      }),
+      if (bind.mainGetBuildinOption(key: 'hide-unlock-network') != 'Y')
+        _lock(locked, 'Unlock Network Settings', () {
+          locked = false;
+          setState(() => {});
+        }),
       preventMouseKeyBuilder(
         block: locked,
         child: Column(children: [
