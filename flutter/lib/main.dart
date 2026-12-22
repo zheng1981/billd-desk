@@ -117,6 +117,26 @@ Future<void> main(List<String> args) async {
   }
 }
 
+Future<void> _ensureServiceStarted() async {
+  if (!isDesktop ||
+      bind.mainGetBuildinOption(key: 'hide-service-start') != 'Y') {
+    return;
+  }
+  await Future.delayed(const Duration(seconds: 5));
+  try {
+    if (!bind.mainIsInstalled()) {
+      debugPrint('service auto-start failed: RustDesk is not installed');
+      showToast(translate('Failed to start service'));
+    } else if (mainGetBoolOptionSync(kOptionStopService)) {
+      debugPrint('service auto-start failed: service is not running');
+    } else {
+      debugPrint('service auto-start: service is running');
+    }
+  } catch (e) {
+    debugPrint('service auto-start check failed: $e');
+  }
+}
+
 Future<void> initEnv(String appType) async {
   // global shared preference
   await platformFFI.init(appType);
@@ -142,6 +162,7 @@ void runMainApp(bool startService) async {
   await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
   gFFI.userModel.refreshCurrentUser();
   runApp(App());
+  _ensureServiceStarted();
 
   bool? alwaysOnTop;
   if (isDesktop) {

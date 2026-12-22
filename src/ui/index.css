@@ -439,3 +439,23 @@ textarea.grey-text {
         font-size: 1em;
     }
 }
+
+/* Custom build: hide permission/feature menu entries in the lite build.
+   Only their rendering is hidden; option values and remote control
+   functionality are left untouched. */
+menu#config-options > li#enable-keyboard,
+menu#config-options > li#enable-clipboard,
+menu#config-options > li#enable-file-transfer,
+menu#config-options > li#enable-camera,
+menu#config-options > li#enable-terminal,
+menu#config-options > li#enable-remote-restart,
+menu#config-options > li#enable-tunnel,
+menu#config-options > li#enable-block-input,
+menu#config-options > li#enable-privacy-mode,
+menu#config-options > li#enable-lan-discovery,
+menu#config-options > li#allow-remote-config-modification,
+menu#config-options > li#allow-websocket,
+menu#config-options > li#allow-insecure-tls-fallback,
+menu#enhancements-menu > li#allow-remove-wallpaper {
+    display: none !important;
+}

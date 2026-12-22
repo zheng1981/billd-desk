@@ -32,7 +32,16 @@ stdout.println("scaleFactor", scaleFactor);
 
 function translate(name) {
     try {
-        return handler.t(name);
+        var translated = handler.t(name);
+        // Custom build: replace the upstream brand shown in Sciter UI copy.
+        if (translated.indexOf('RustDesk') >= 0) {
+            var brand = '';
+            try { brand = handler.get_app_name(); } catch(_) { brand = ''; }
+            if (brand && brand != 'RustDesk') {
+                return translated.split('RustDesk').join(brand);
+            }
+        }
+        return translated;
     } catch(_) {
         return name;
     }
